@@ -142,13 +142,13 @@
     <div class="section-head">
       <p class="eyebrow">B. Customer documents</p>
       <h2>Upload invoices and reports.</h2>
-      <p>Each PDF goes to one customer's portal, an invoice under Invoices and a report under Reports, and only that customer sees it. PDF only, up to 4 MB each. The portal does not tell the customer for you: after an upload, copy the notice email into a new email in Proton Mail.</p>
+      <p>Each file goes to one customer's portal, an invoice under Invoices and a report under Reports, and only that customer sees it. PDF, JPG or PNG, up to 4 MB each; a bigger photo is made smaller before it uploads. The portal does not tell the customer for you: after an upload, copy the notice email into a new email in Proton Mail.</p>
     </div>
 
     <div class="admin-grid">
       <div class="admin-card">
         <h3>Upload a document</h3>
-        <p>Pick the customer, Invoice or Report, and the date, then the PDF.</p>
+        <p>Pick the customer, Invoice or Report, and the date, then the file: a PDF, or a photo (JPG or PNG).</p>
         <form class="form" data-upload method="post" action="/api/admin/files" novalidate autocomplete="off">
           <div class="field">
             <label for="f-find">Customer</label>
@@ -158,12 +158,12 @@
           </div>
           <fieldset class="field seg">
             <legend>Type</legend>
-            <label class="seg-opt"><input type="radio" name="type" value="invoice"> <span>Invoice<small>A PDF copy</small></span></label>
+            <label class="seg-opt"><input type="radio" name="type" value="invoice"> <span>Invoice<small>A copy, PDF or photo</small></span></label>
             <label class="seg-opt"><input type="radio" name="type" value="test-sheet"> <span>Report<small>Field Service Report, boiler report, test sheet</small></span></label>
           </fieldset>
           <div class="field"><label for="f-date">Date</label><span class="hint" id="f-date-hint">The date on the document.</span><input id="f-date" name="date" type="date" min="1982-01-01" required aria-describedby="f-date-hint"></div>
           <div class="field"><label for="f-title">Title <span class="opt">(optional)</span></label><span class="hint" id="f-title-hint">For example: Boiler room, monthly test. Leave it blank and the list shows the type and the date.</span><input id="f-title" name="title" type="text" maxlength="120" autocomplete="off" aria-describedby="f-title-hint"></div>
-          <div class="field"><label for="f-file">PDF file</label><span class="hint" id="f-file-hint">PDF only, up to 4 MB, the most the website takes in one upload. A scanned report is usually well under 1 MB; if yours is bigger, scan it again in black and white at 200 dpi.</span><input id="f-file" name="file" type="file" accept="application/pdf,.pdf" required aria-describedby="f-file-hint"></div>
+          <div class="field"><label for="f-file">File</label><span class="hint" id="f-file-hint">PDF, JPG or PNG, up to 4 MB, the most the website takes in one upload. A photo over 4 MB is made smaller here before it uploads, and stays easy to read. A photo's location and camera details are taken out before it uploads. A scanned PDF is usually well under 1 MB; if yours is bigger, scan it again in black and white at 200 dpi.</span><input id="f-file" name="file" type="file" accept="application/pdf,.pdf,image/jpeg,.jpg,.jpeg,image/png,.png" required aria-describedby="f-file-hint"></div>
           <p class="msg" data-msg role="alert" tabindex="-1" hidden></p>
           <div class="upload-progress" data-progress hidden><progress max="100" value="0" data-progress-bar aria-label="Upload progress"></progress><span data-progress-text aria-live="polite">Uploading...</span></div>
           <button class="btn btn-primary" type="submit">Upload</button>
@@ -194,7 +194,7 @@
       <div class="btn-row" style="margin-top:12px">
         <button class="btn btn-outline" type="button" data-notice-done>Done, hide it</button>
       </div>
-      <p class="warn">The portal does not send this notice for you. Copy notice email puts the Chemtec email on your clipboard: paste it into a new email in Proton Mail, add their address and the subject shown above, and send it. It says a new document is in their portal; the PDF itself stays in the portal.</p>
+      <p class="warn">The portal does not send this notice for you. Copy notice email puts the Chemtec email on your clipboard: paste it into a new email in Proton Mail, add their address and the subject shown above, and send it. It says a new document is in their portal; the file itself stays in the portal.</p>
     </div>
   </div>
 </div></section>
@@ -209,7 +209,7 @@
     <div class="lives">
       <div><div><b>The website and the portal</b><p>Run on Netlify, in the project chemtecpro.</p></div><div class="mono" data-site>Netlify project: chemtecpro</div></div>
       <div><div><b>Where logins are kept</b><p>A private Netlify Blobs store called portal-users. One record per login, filed under the account number (an admin under their username), in lowercase.</p></div><div class="mono">getStore({ name: "portal-users", consistency: "strong" })<br>store portal-users, key = account number in lowercase, for example 0001</div></div>
-      <div><div><b>Where customer documents are kept</b><p>A private Netlify Blobs store called portal-files. Each PDF and its record (type, date, title, size, who uploaded it and when, how often the customer opened it), filed under the customer's account number. Never public: only the portal's own functions read it, after checking the login. A customer gets only their own; only an admin uploads or deletes. Deleting a customer's login deletes their documents too.</p></div><div class="mono">getStore({ name: "portal-files", consistency: "strong" })<br>doc/&lt;account&gt;/&lt;id&gt; the record, pdf/&lt;account&gt;/&lt;id&gt; the PDF<br>id = 32 random hex characters; PDF only (%PDF-), up to 4 MB; 60 uploads an hour per admin, 120 opens per 10 minutes per login</div></div>
+      <div><div><b>Where customer documents are kept</b><p>A private Netlify Blobs store called portal-files. Each file (PDF, JPG or PNG) and its record (type, kind, date, title, size, who uploaded it and when, how often the customer opened it), filed under the customer's account number. Never public: only the portal's own functions read it, after checking the login. A customer gets only their own; only an admin uploads or deletes. Deleting a customer's login deletes their documents too.</p></div><div class="mono">getStore({ name: "portal-files", consistency: "strong" })<br>doc/&lt;account&gt;/&lt;id&gt; the record, pdf/&lt;account&gt;/&lt;id&gt; the file<br>id = 32 random hex characters; PDF, JPG or PNG (told apart by their first bytes), up to 4 MB; 60 uploads an hour per admin, 120 opens per 10 minutes per login</div></div>
       <div><div><b>Passwords</b><p>Kept only as a scrambled one way hash. Nobody can read a password back, not even on this page.</p></div><div class="mono">node:crypto scrypt (N=32768, r=8, p=1), random 16 byte salt, field passwordHash</div></div>
       <div><div><b>Login emails</b><p>The Chemtec branded login email. The site sends it through Resend only when automatic email is set up (RESEND_API_KEY) and you tick Email the login now or press Send; otherwise you copy it into your own email. The temporary password goes into that one email and is never kept. Up to 30 sends an hour per admin.</p></div><div class="mono">netlify/lib/email-templates.mjs (the email) and netlify/lib/mailer.mjs (the send)<br>POST https://api.resend.com/emails, Authorization: Bearer &lt;RESEND_API_KEY&gt;<br>from PORTAL_FROM, reply_to PORTAL_REPLY_TO<br>store portal-mail, key sends-&lt;admin username&gt; (send times only)</div></div>
       <div><div><b>Staying logged in</b><p>A signed cookie that lasts 8 hours. Turning a login off, resetting it or deleting it ends its sessions at once. 10 wrong passwords lock that login for 15 minutes.</p></div><div class="mono">cookie __Host-chemtec_session, HMAC SHA-256 signed with SESSION_SECRET; HttpOnly, Secure, SameSite=Lax, Path=/</div></div>
