@@ -8,18 +8,27 @@
 //   the store   Netlify Blobs, store "portal-files" (site wide, strong consistency). Never served publicly: only the
 //               portal's own functions read it, and only after checking the session.
 //                 doc/<owner>/<id>        the record (JSON): type, date, title, size, who uploaded it and when, opens
-//                 pdf/<owner>/<id>        the PDF itself
+//                 pdf/<owner>/<id>        the file itself (the key name stays "pdf/" for every kind, so nothing moves)
 //                 rate/<what>-<username>  recent times only, for the upload and open limits
 //               owner = the customer's login key (their account number in lowercase, as in "portal-users")
 //               ownerSince = that login's createdAt, so an account number deleted and added again later never
 //               sees the earlier customer's documents (they are hidden from the new login and cleaned up on delete)
 //               id    = 32 random hex characters (128 bits from node:crypto), so an address cannot be guessed
-//   the rules   PDF only: sent as application/pdf AND the file starts with %PDF-. At most 4 MB (Netlify Functions
+//   the rules   PDF, JPG or PNG (v1.2.1, 2 Dec 2026, Alex: "we also need jpg as well"; some reports are photos). The
+//               kind is decided by the file's first bytes (its magic bytes), never by its name or the browser's type
+//               alone: %PDF- is a PDF, FF D8 FF is a JPG, 89 50 4E 47 0D 0A 1A 0A is a PNG. The browser's type must
+//               still be one of the three and the same family as the bytes (a PDF sent as a PDF, a picture as a
+//               picture), and the record stores the REAL type found in the bytes. A picture must also be readable:
+//               at least 100 bytes, a real size in its header (a JPG's frame header, a PNG's IHDR), and at most
+//               12,000 px a side and 50 megapixels, so no file can crash a customer's browser tab. Anything else is
+//               refused. A JPG or PNG over 4 MB is made smaller in the admin's browser before it is sent, and a JPG
+//               that carries camera details (location, time, phone) is saved again without them (the server
+//               never resizes). At most 4 MB (Netlify Functions
 //               buffer at most 6 MB per request and per answer, and base64 adds about a third, so about 4.5 MB of
 //               real file fits; 4 MB keeps a margin). Uploads: 60 an hour per admin. Opens: 120 every 10 minutes per login.
 //   the portal never sends email: after an upload the admin page offers Copy notice email (../lib/email-templates.mjs).
 //
-// Built by Apex Solved for Chemtec Products Company, 9 Oct 2026.
+// Built by Apex Solved for Chemtec Products Company, 9 Oct 2026. v1.2.1 (JPG and PNG uploads), 2 Dec 2026.
 
 import { randomBytes, createHash } from "node:crypto";
 import { getStore } from "@netlify/blobs";
@@ -28,6 +37,21 @@ import { USERNAME_RE } from "./session.mjs";
 export const FILES_STORE = "portal-files";
 export const MAX_FILE_BYTES = 4 * 1024 * 1024; // 4 MB: Netlify buffers 6 MB and base64 adds about a third
 export const MAX_FILE_LABEL = "4 MB";
+// v1.2.1 (2 Dec 2026): the kinds a document can be. The key is the content type stored on the record and sent back.
+export const KINDS = {
+  "application/pdf": { label: "PDF", ext: "pdf" },
+  "image/jpeg": { label: "JPG", ext: "jpg" },
+  "image/png": { label: "PNG", ext: "png" },
+};
+// the browser's own type must be one of these (it never decides the kind: the bytes do)
+export const DECLARED_TYPES = new Set(["application/pdf", "image/jpeg", "image/jpg", "image/pjpeg", "image/png"]);
+export const WRONG_KIND = "Upload a PDF, JPG or PNG file.";
+// v1.2.1 (2 Dec 2026, after the review): a picture must be readable and of a size a browser can show
+export const BAD_IMAGE = "That picture could not be read. Open it, save it again as a JPG or PNG, then upload it.";
+export const HUGE_IMAGE = "That picture is too large to show on a screen. Save it smaller (under 12,000 pixels a side), then upload it.";
+export const MIN_IMAGE_BYTES = 100;
+export const MAX_IMAGE_SIDE = 12000;
+export const MAX_IMAGE_PIXELS = 50 * 1000 * 1000;
 export const MAX_BODY_BYTES = MAX_FILE_BYTES + 64 * 1024; // the file plus the form fields and the multipart wrapping
 // the stored type key: its label (what people read)
 export const TYPES = { "test-sheet": "Report", invoice: "Invoice" };
@@ -65,6 +89,93 @@ export function isPdf(bytes) {
   return b.length > 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d;
 }
 
+/** True when these bytes start with the JPEG marker FF D8 FF. */
+export function isJpeg(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  return b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+/** True when these bytes start with the 8 byte PNG signature 89 50 4E 47 0D 0A 1A 0A. */
+export function isPng(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  return b.length > 8 && PNG_SIGNATURE.every((x, i) => b[i] === x);
+}
+
+/** The real content type of these bytes, from their magic bytes only: application/pdf, image/jpeg, image/png, or null. */
+export function detectKind(bytes) {
+  if (isPdf(bytes)) return "application/pdf";
+  if (isJpeg(bytes)) return "image/jpeg";
+  if (isPng(bytes)) return "image/png";
+  return null;
+}
+
+/** True when the browser's own type is the same family as the kind found in the bytes: a PDF sent as a PDF, a JPG or
+ * PNG sent as a picture (a JPG named .png is fine: it is stored and served as what it really is). */
+export function declaredMatches(declared, contentType) {
+  const d = String(declared || "").toLowerCase();
+  if (!DECLARED_TYPES.has(d) || !contentType) return false;
+  return (d === "application/pdf") === (contentType === "application/pdf");
+}
+
+/** The width and height in a JPG's frame header (SOF0 to SOF15, not C4, C8 or CC), walking the segments from the
+ * start; null when there is none before the image data, or the file is broken. */
+export function jpegSize(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (!isJpeg(b)) return null;
+  let i = 2;
+  while (i + 3 < b.length) {
+    if (b[i] !== 0xff) return null;
+    const m = b[i + 1];
+    if (m === 0xff) { i += 1; continue; } // a fill byte
+    if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; } // markers with no length
+    if (m === 0xd9 || m === 0xda) return null; // the end, or the image data, before any frame header
+    const len = (b[i + 2] << 8) | b[i + 3];
+    if (len < 2) return null;
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      if (len < 7 || i + 8 >= b.length) return null;
+      const height = (b[i + 5] << 8) | b[i + 6];
+      const width = (b[i + 7] << 8) | b[i + 8];
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+/** The width and height in a PNG's IHDR chunk (it must come first, right after the signature), or null. */
+export function pngSize(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (!isPng(b) || b.length < 33) return null;
+  const u32 = (o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  if (u32(8) !== 13 || b[12] !== 0x49 || b[13] !== 0x48 || b[14] !== 0x44 || b[15] !== 0x52) return null;
+  const width = u32(16);
+  const height = u32(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/** A picture's check before it is stored: { ok: true, width, height } or { ok: false, error } in plain words.
+ * PDFs are not checked here (their rules are unchanged since v1.1). */
+export function imageCheck(bytes, contentType) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (b.length < MIN_IMAGE_BYTES) return { ok: false, error: BAD_IMAGE };
+  const size = contentType === "image/jpeg" ? jpegSize(b) : contentType === "image/png" ? pngSize(b) : null;
+  if (!size) return { ok: false, error: BAD_IMAGE };
+  if (size.width > MAX_IMAGE_SIDE || size.height > MAX_IMAGE_SIDE || size.width * size.height > MAX_IMAGE_PIXELS) return { ok: false, error: HUGE_IMAGE };
+  return { ok: true, width: size.width, height: size.height };
+}
+
+/** A stored record's content type. Records written before v1.2.1 have none or application/pdf: they are PDFs. */
+export function recordType(rec) {
+  const t = rec && typeof rec.contentType === "string" ? rec.contentType : "";
+  return Object.prototype.hasOwnProperty.call(KINDS, t) ? t : "application/pdf";
+}
+
+/** "PDF", "JPG" or "PNG", for the lists. */
+export function kindLabel(contentType) {
+  return (KINDS[contentType] || KINDS["application/pdf"]).label;
+}
+
 /** A document type ("test-sheet", shown as Report, or "invoice"), or null. */
 export function cleanType(raw) {
   const t = String(raw ?? "").trim().toLowerCase();
@@ -92,11 +203,13 @@ export function longDate(ymd) {
   return `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}, ${m[1]}`;
 }
 
-/** The file name a browser shows or saves: only letters, digits, dashes and the date, so it is safe in a header. */
-export function safeFileName(type, date) {
+/** The file name a browser shows or saves: only letters, digits, dashes, the date and the kind's own extension
+ * (.pdf, .jpg or .png from the stored content type), so it is safe in a header. */
+export function safeFileName(type, date, contentType = "application/pdf") {
   const t = FILE_WORDS[cleanType(type)] || "document";
   const d = /^\d{4}-\d{2}-\d{2}$/.test(String(date || "")) ? date : "undated";
-  return `Chemtec-${t}-${d}.pdf`;
+  const ext = (KINDS[contentType] || KINDS["application/pdf"]).ext;
+  return `Chemtec-${t}-${d}.${ext}`;
 }
 
 /** The name the file had on the admin's computer, cut down to plain characters (shown to admins only). */
@@ -107,7 +220,7 @@ export function cleanOriginalName(raw) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 120);
-  return s || "file.pdf";
+  return s || "file";
 }
 
 export function sha256(bytes) {
@@ -115,7 +228,8 @@ export function sha256(bytes) {
 }
 
 /** A new document record. Every upload says who, when, what type, how big. */
-export function newDocRecord({ id, owner, ownerSince, accountNumber, type, date, title, size, hash, originalName, uploadedBy, now = new Date() }) {
+export function newDocRecord({ id, owner, ownerSince, accountNumber, type, date, title, size, hash, originalName, uploadedBy, contentType = "application/pdf", now = new Date() }) {
+  const ct = Object.prototype.hasOwnProperty.call(KINDS, contentType) ? contentType : "application/pdf";
   return {
     id,
     owner,
@@ -126,8 +240,8 @@ export function newDocRecord({ id, owner, ownerSince, accountNumber, type, date,
     title,
     size,
     sha256: hash,
-    contentType: "application/pdf",
-    fileName: safeFileName(type, date),
+    contentType: ct,
+    fileName: safeFileName(type, date, ct),
     originalName: cleanOriginalName(originalName),
     uploadedAt: now.toISOString(),
     uploadedBy,
@@ -151,6 +265,8 @@ export function customerDoc(rec) {
     dateLabel: longDate(rec.date),
     title: rec.title || "",
     size: Number(rec.size) || 0,
+    contentType: recordType(rec),
+    kind: kindLabel(recordType(rec)),
     uploadedAt: rec.uploadedAt || null,
     href: `/api/files/${rec.id}`,
   };
@@ -162,7 +278,7 @@ export function adminDoc(rec) {
     ...customerDoc(rec),
     owner: rec.owner,
     accountNumber: rec.accountNumber || rec.owner,
-    fileName: safeFileName(rec.type, rec.date), // from the type and date, so records stored before v1.2 say report too
+    fileName: safeFileName(rec.type, rec.date, recordType(rec)), // from the type, date and kind, so records stored before v1.2 say report too
     originalName: rec.originalName || "",
     sha256: rec.sha256 || "",
     uploadedBy: rec.uploadedBy || "",
@@ -215,7 +331,7 @@ export async function getDoc(owner, id, since) {
   return rec && typeof rec === "object" && rec.owner === o && rec.id === id && (since === undefined || rec.ownerSince === since) ? rec : null;
 }
 
-/** The PDF bytes, or null. */
+/** The file's bytes (a PDF, JPG or PNG; the key is still pdf/<owner>/<id>), or null. */
 export async function getPdf(owner, id) {
   const o = cleanOwner(owner);
   if (!o || !ID_RE.test(String(id || ""))) return null;
@@ -223,7 +339,14 @@ export async function getPdf(owner, id) {
   return buf ? new Uint8Array(buf) : null;
 }
 
-/** Remove one document: the PDF first, then its record (so no record ever outlives a removal half done). */
+export const getFileBytes = getPdf;
+
+/** True when the stored bytes really are the kind the record says (checked again on every open). */
+export function bytesMatchRecord(rec, bytes) {
+  return !!bytes && detectKind(bytes) === recordType(rec);
+}
+
+/** Remove one document: the file first, then its record (so no record ever outlives a removal half done). */
 export async function deleteDoc(owner, id) {
   const s = filesStore();
   await s.delete(pdfKey(owner, id));
@@ -322,11 +445,15 @@ export async function readBodyCapped(req, max = MAX_BODY_BYTES) {
   return { bytes: Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))) };
 }
 
-/** The headers every PDF answer carries. */
-export function pdfHeaders(rec, size) {
-  return {
-    "content-type": "application/pdf",
-    "content-disposition": `inline; filename="${safeFileName(rec.type, rec.date)}"`,
+/** The headers every file answer carries: the stored kind's real type, inline, nosniff, private no-store. An image
+ * also gets a locked down Content-Security-Policy (no scripts, no forms, never framed, a sandbox), so even a file that is a JPG on
+ * the outside and something else inside can only ever show as a picture. A PDF does not: Chrome's PDF viewer does not
+ * open under a sandbox. */
+export function fileHeaders(rec, size) {
+  const ct = recordType(rec);
+  const h = {
+    "content-type": ct,
+    "content-disposition": `inline; filename="${safeFileName(rec.type, rec.date, ct)}"`,
     "content-length": String(size),
     "x-content-type-options": "nosniff",
     "cache-control": "private, no-store, max-age=0",
@@ -334,7 +461,10 @@ export function pdfHeaders(rec, size) {
     "referrer-policy": "no-referrer",
     "cross-origin-resource-policy": "same-origin",
   };
+  if (ct !== "application/pdf") h["content-security-policy"] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox";
+  return h;
 }
+export const pdfHeaders = fileHeaders; // the v1.2 name
 
 /** A navigation (someone opened the link in a tab), rather than the page's own script asking for JSON. */
 export function isNavigation(req) {
@@ -358,7 +488,7 @@ export function filesCall(op, owner, id) {
       };
     case "upload":
       return {
-        sdk: `${sdk}.set("${p}", <the PDF bytes>)  then  .setJSON("${d}", { type, date, title, size, sha256, uploadedBy, uploadedAt, ... }, { onlyIfNew: true })`,
+        sdk: `${sdk}.set("${p}", <the file bytes: PDF, JPG or PNG>)  then  .setJSON("${d}", { type, date, title, size, sha256, uploadedBy, uploadedAt, ... }, { onlyIfNew: true })`,
         rest: `PUT ${base}/${p}  then  PUT ${base}/${d}  (${auth}, If-None-Match: *)  body: the JSON record`,
       };
     case "delete":
