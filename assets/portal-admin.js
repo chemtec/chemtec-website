@@ -12,6 +12,12 @@
    email), Open in my email app (plain text) and a Preview. Each customer row in All logins has a Documents button.
    v1.2 (22 Oct 2026): the type reads Invoice or Report (Field Service Report, boiler report, test sheet); the stored
    key of a report is still "test-sheet". Neither is picked ahead, so every upload lands in the column the admin chose.
+   v1.2.1 (2 Dec 2026, Alex: "we also need jpg as well"): a PDF, JPG or PNG. A JPG or PNG over 4 MB (a phone photo)
+   is made smaller here before it is sent: drawn on a canvas, longest side about 2400 px, saved as a JPG at quality
+   0.85 (once more at 2000 px and 0.8 if that is still too big), and the page says so. A JPG that carries camera
+   details (an APP1 segment: Exif or XMP, where a phone writes the location, the time and the phone model) is saved
+   again here at its own size, JPG quality 0.92, without them, and the page says so. The server decides the kind
+   from the file's first bytes; this page only picks out the obvious wrong ones early. Lists show the kind and size.
    Nothing secret is in this file. */
 (function () {
   'use strict';
@@ -582,6 +588,10 @@
 
   // ---------- customer documents (9 Oct 2026) ----------
   var MAX_FILE = 4 * 1024 * 1024; // Netlify buffers 6 MB per request and base64 adds about a third
+  var MAX_PHOTO_IN = 40 * 1024 * 1024; // a photo bigger than this is not opened in the browser to be made smaller
+  var SHRINK_STEPS = [[2400, 0.85], [2000, 0.8]]; // longest side in px, JPG quality: tried in order until under 4 MB
+  var CLEAN_STEP = [100000, 0.92]; // a JPG under 4 MB with camera details: saved again at its own size, without them
+  var WRONG_KIND = 'Upload a PDF, JPG or PNG file.';
   var upForm = $('form[data-upload]');
   var upMsg = $('[data-msg]', upForm);
   var upBtn = $('button[type="submit"]', upForm);
@@ -683,7 +693,7 @@
       top.appendChild(el('span', 'ftype ' + (d.type === 'invoice' ? 'invoice' : 'test-sheet'), d.typeLabel));
       top.appendChild(el('b', null, d.title || d.dateLabel));
       main.appendChild(top);
-      main.appendChild(el('span', 'sub', d.dateLabel + ' · PDF · ' + kb(d.size)));
+      main.appendChild(el('span', 'sub', d.dateLabel + ' · ' + (d.kind || 'PDF') + ' · ' + kb(d.size)));
       main.appendChild(el('span', 'sub', 'Uploaded ' + when(d.uploadedAt) + ' by ' + d.uploadedBy + '. ' + (d.opens ? 'Opened by the customer ' + d.opens + (d.opens === 1 ? ' time' : ' times') + ', last ' + when(d.lastOpenedAt) + '.' : 'Not opened by the customer yet.')));
       li.appendChild(main);
       var acts = el('div', 'acts');
@@ -691,7 +701,7 @@
       open.href = d.href;
       open.target = '_blank';
       open.rel = 'noopener';
-      open.setAttribute('aria-label', 'Open ' + d.typeLabel + ', ' + d.dateLabel + ', PDF, in a new tab');
+      open.setAttribute('aria-label', 'Open ' + d.typeLabel + ', ' + d.dateLabel + ', ' + (d.kind || 'PDF') + ', in a new tab');
       acts.appendChild(open);
       var del = el('button', 'danger', 'Delete');
       del.type = 'button';
@@ -709,7 +719,7 @@
         if (bounce(res)) return;
         restore();
         if (!res.ok) { show(filesMsg, (res.data && res.data.error) || GENERIC, 'bad'); return; }
-        addLog('Deleted the ' + d.typeLabel.toLowerCase() + (d.title ? ' "' + d.title + '"' : '') + ' (' + d.dateLabel + ') of customer ' + d.accountNumber + '. The PDF and its record are gone.', res.data.call);
+        addLog('Deleted the ' + d.typeLabel.toLowerCase() + (d.title ? ' "' + d.title + '"' : '') + ' (' + d.dateLabel + ') of customer ' + d.accountNumber + '. The file and its record are gone.', res.data.call);
         loadFiles(shownFor).then(function () { show(filesMsg, 'Deleted the ' + d.typeLabel.toLowerCase() + ' of ' + d.dateLabel + '.', 'good'); });
         loadUsers(false);
       });
@@ -741,24 +751,156 @@
     if (!filesDate.value) { markBad(filesDate, "Enter the document's date."); return; }
     if (filesDate.validity && (filesDate.validity.rangeOverflow || filesDate.validity.rangeUnderflow || filesDate.validity.badInput)) { markBad(filesDate, 'Check the date. Use the date on the document (1982 to next year).'); return; }
     var file = filesFile.files && filesFile.files[0];
-    if (!file) { markBad(filesFile, 'Choose the PDF to upload.'); return; }
-    if (file.size > MAX_FILE) { markBad(filesFile, 'That file is ' + kb(file.size) + '. The website takes PDFs up to 4 MB. Scan it again in black and white at 200 dpi, or save it as a smaller PDF, then upload it.'); return; }
-    var isPdfName = /\.pdf$/i.test(file.name || '');
-    if (file.type !== 'application/pdf' && !(file.type === '' && isPdfName)) { markBad(filesFile, 'Only PDF files can be uploaded.'); return; }
-    if (file.type === '') file = new File([file], file.name, { type: 'application/pdf' }); // the server still checks it starts with %PDF-
+    if (!file) { markBad(filesFile, 'Choose the file to upload.'); return; }
+    var kind = uploadKind(file);
+    if (!kind) { markBad(filesFile, WRONG_KIND); return; }
+    if (kind !== file.type) file = new File([file], file.name, { type: kind }); // the server still checks the first bytes
+    var type = typeEl.value;
+    if (kind === 'application/pdf') {
+      if (file.size <= MAX_FILE) { sendUpload(account, type, file, null); return; }
+      markBad(filesFile, 'That PDF is ' + kb(file.size) + '. The website takes files up to 4 MB. Scan it again in black and white at 200 dpi, or save it as a smaller PDF, then upload it.');
+      return;
+    }
+    if (file.size > MAX_PHOTO_IN) { markBad(filesFile, 'That photo is ' + kb(file.size) + ', too big to make smaller here. Save it as a smaller JPG (under 4 MB), then upload it.'); return; }
 
+    var small = file.size <= MAX_FILE;
+    busy(true, small ? 'Getting the photo ready...' : 'Making the photo smaller...');
+    (kind === 'image/jpeg' ? hasCameraDetails(file) : Promise.resolve(false)).then(function (details) {
+      // a small picture with no camera details goes up exactly as it is
+      if (small && !details) { sendUpload(account, type, file, null); return; }
+      // otherwise it is drawn again here: at its own size first when it is small (only the details go), then smaller
+      return shrinkPhoto(file, small).then(function (out) {
+        if (!out) {
+          if (small) { sendUpload(account, type, file, null); return; } // could not be saved again under 4 MB: as it is
+          busy(false);
+          markBad(filesFile, 'That photo is still over 4 MB after making it smaller. Save it as a smaller JPG, or scan the page as a PDF, then upload it.');
+          return;
+        }
+        sendUpload(account, type, out.file, { from: file.size, to: out.file.size, width: out.width, height: out.height, resized: out.resized, details: details });
+      }, function () {
+        if (small) { sendUpload(account, type, file, null); return; } // this browser could not open it: as it is
+        busy(false);
+        markBad(filesFile, 'This browser could not open that photo to make it smaller. Save it as a smaller JPG (under 4 MB), then upload it.');
+      });
+    });
+  });
+
+  // true when a JPG carries an APP1 segment (Exif or XMP: the location, the time and the phone model), looking only
+  // at the segments before the image data, in the first 512 KB
+  function hasCameraDetails(file) {
+    return new Promise(function (resolve) {
+      var r = new FileReader();
+      r.onerror = function () { resolve(false); };
+      r.onload = function () {
+        var b = new Uint8Array(r.result || new ArrayBuffer(0));
+        var i = 2;
+        while (i + 3 < b.length && b[i] === 0xff) {
+          var m = b[i + 1];
+          if (m === 0xff) { i += 1; continue; }
+          if (m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+          if (m === 0xda || m === 0xd9) break;
+          if (m === 0xe1) { resolve(true); return; }
+          i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+        }
+        resolve(false);
+      };
+      r.readAsArrayBuffer(file.slice(0, 512 * 1024));
+    });
+  }
+
+  // the kind to send, from the browser's type (or, when the browser gives none, the name's ending); '' = not allowed
+  function uploadKind(file) {
+    var t = String(file.type || '').toLowerCase();
+    if (t === 'application/pdf' || t === 'image/png') return t;
+    if (t === 'image/jpeg' || t === 'image/jpg' || t === 'image/pjpeg') return 'image/jpeg';
+    if (t !== '') return '';
+    var m = /\.(pdf|jpe?g|png)$/i.exec(file.name || '');
+    if (!m) return '';
+    var ext = m[1].toLowerCase();
+    return ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : 'image/jpeg';
+  }
+
+  function busy(on, text) {
+    upBtn.disabled = !!on;
+    upBtn.textContent = on ? 'Uploading...' : 'Upload';
+    progress.hidden = !on;
+    progressBar.value = 0;
+    progressText.textContent = text || '';
+  }
+
+  // open the photo for drawing: createImageBitmap (turned the way the camera held it), or an <img> from a data: address
+  // (the portal's Content-Security-Policy allows data: images, not blob: ones)
+  function decodePhoto(file) {
+    function viaImg() {
+      return new Promise(function (resolve, reject) {
+        var r = new FileReader();
+        r.onerror = function () { reject(new Error('read')); };
+        r.onload = function () {
+          var img = new Image();
+          img.onload = function () { resolve({ src: img, width: img.naturalWidth, height: img.naturalHeight, done: function () {} }); };
+          img.onerror = function () { reject(new Error('decode')); };
+          img.src = r.result;
+        };
+        r.readAsDataURL(file);
+      });
+    }
+    if (typeof window.createImageBitmap !== 'function') return viaImg();
+    return window.createImageBitmap(file, { imageOrientation: 'from-image' }).then(function (b) {
+      return { src: b, width: b.width, height: b.height, done: function () { if (b.close) b.close(); } };
+    }, viaImg);
+  }
+
+  // one try: longest side at most maxSide px (never made bigger), white behind any see through part, saved as a JPG
+  function drawJpeg(p, maxSide, quality) {
+    var scale = Math.min(1, maxSide / Math.max(p.width, p.height));
+    var w = Math.max(1, Math.round(p.width * scale));
+    var h = Math.max(1, Math.round(p.height * scale));
+    var c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    var ctx = c.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(p.src, 0, 0, w, h);
+    return new Promise(function (resolve) {
+      c.toBlob(function (blob) { c.width = 0; c.height = 0; resolve(blob ? { blob: blob, width: w, height: h } : null); }, 'image/jpeg', quality);
+    });
+  }
+
+  // the photo drawn again as a JPG (no camera details): { file, width, height, resized } under 4 MB, or null when
+  // every step is still too big. keepSize: try it at its own size first (a small photo that only loses its details)
+  function shrinkPhoto(file, keepSize) {
+    var name = String(file.name || 'photo').replace(/\.[A-Za-z0-9]+$/, '') + '.jpg';
+    var steps = keepSize ? [CLEAN_STEP].concat(SHRINK_STEPS) : SHRINK_STEPS;
+    return decodePhoto(file).then(function (p) {
+      if (!p.width || !p.height) { p.done(); throw new Error('decode'); }
+      var step = 0;
+      function next() {
+        if (step >= steps.length) { p.done(); return null; }
+        var s = steps[step++];
+        return drawJpeg(p, s[0], s[1]).then(function (r) {
+          if (r && r.blob.size <= MAX_FILE) {
+            p.done();
+            return { file: new File([r.blob], name, { type: 'image/jpeg' }), width: r.width, height: r.height, resized: r.width !== p.width || r.height !== p.height };
+          }
+          return next();
+        });
+      }
+      return next();
+    });
+  }
+
+  function sendUpload(account, type, file, shrunk) {
     var fd = new FormData();
     fd.append('account', account);
-    fd.append('type', typeEl.value);
+    fd.append('type', type);
     fd.append('date', filesDate.value);
     fd.append('title', filesTitle.value);
     fd.append('file', file, file.name);
 
-    upBtn.disabled = true;
-    upBtn.textContent = 'Uploading...';
-    progress.hidden = false;
-    progressBar.value = 0;
-    progressText.textContent = 'Uploading... 0%';
+    busy(true, 'Uploading... 0%');
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/admin/files');
     xhr.setRequestHeader('x-requested-with', 'chemtec-portal');
@@ -769,7 +911,7 @@
       progressBar.value = p;
       progressText.textContent = p < 100 ? 'Uploading... ' + p + '%' : 'Checking the file...';
     });
-    function finish() { upBtn.disabled = false; upBtn.textContent = 'Upload'; progress.hidden = true; }
+    function finish() { busy(false); }
     xhr.addEventListener('error', function () { finish(); show(upMsg, 'We could not reach the portal. Check your connection and try again.', 'bad'); });
     xhr.addEventListener('load', function () {
       finish();
@@ -778,21 +920,23 @@
       if (!res.ok) {
         var field = res.data && res.data.field;
         var input = field === 'account' ? filesFind : field === 'date' ? filesDate : field === 'file' ? filesFile : null;
-        markBad(input, (res.data && res.data.error) || (res.status === 413 ? 'That file is over 4 MB, the most the website takes in one upload. Scan it again in black and white at 200 dpi, or save it as a smaller PDF, then upload it.' : GENERIC));
+        markBad(input, (res.data && res.data.error) || (res.status === 413 ? 'That file is over 4 MB, the most the website takes in one upload. Scan it again in black and white at 200 dpi, or save it as a smaller PDF or JPG, then upload it.' : GENERIC));
         return;
       }
       var d = res.data;
       var doc = d.document;
       filesFile.value = '';
       filesTitle.value = '';
-      show(upMsg, 'Uploaded. ' + d.customer.loginName + ' sees it now under ' + whereFor(doc) + '.', 'good');
-      addLog('Uploaded ' + (doc.type === 'invoice' ? 'an invoice' : 'a report') + (doc.title ? ' "' + doc.title + '"' : '') + ' (' + doc.dateLabel + ', ' + kb(doc.size) + ') for customer ' + d.customer.loginName + ' (' + d.customer.displayName + ').', d.call);
+      var smaller = shrunk && shrunk.resized ? ' The photo was ' + kb(shrunk.from) + ', so it was made smaller first: ' + shrunk.width + ' by ' + shrunk.height + ' px, ' + kb(shrunk.to) + '.' : '';
+      if (shrunk && shrunk.details) smaller += ' Its location and camera details were taken out first.';
+      show(upMsg, 'Uploaded. ' + d.customer.loginName + ' sees it now under ' + whereFor(doc) + '.' + smaller, 'good');
+      addLog('Uploaded ' + (doc.type === 'invoice' ? 'an invoice' : 'a report') + (doc.title ? ' "' + doc.title + '"' : '') + ' (' + doc.dateLabel + ', ' + (doc.kind || 'PDF') + ', ' + kb(doc.size) + ') for customer ' + d.customer.loginName + ' (' + d.customer.displayName + ').' + smaller, d.call);
       showNotice(d);
       loadFiles(d.customer.username);
       loadUsers(false);
     });
     xhr.send(fd);
-  });
+  }
 
   // ---------- the notice panel: Copy notice email ----------
   var noticePanel = $('[data-notice]');

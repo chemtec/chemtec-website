@@ -1,6 +1,6 @@
 /* Chemtec customer portal: log in, choose a password, the customer page, log out (8 Oct 2026).
    Your documents (9 Oct 2026): the test sheets and invoices Chemtec uploaded for this login, newest first, from
-   GET /api/files; each opens as a PDF from /api/files/<id> in a new tab.
+   GET /api/files; each opens from /api/files/<id> in a new tab (a PDF, or since v1.2.1 a JPG or PNG picture).
    v1.2 (22 Oct 2026, Alex): right below Pay, two columns: Invoices (type "invoice") on the left and Reports (the stored
    type "test-sheet": Field Service Reports, boiler reports, test sheets) on the right, each newest first. The safety
    data sheets, manuals and bulletins sit in a <details> accordion, closed until opened; an address that points into
@@ -314,8 +314,9 @@
     main.appendChild(el('b', null, d.title || d.dateLabel));
     if (d.title) main.appendChild(el('span', 'fdate', d.dateLabel));
     a.appendChild(main);
-    a.appendChild(el('span', 'dl', 'PDF \u00b7 ' + kb(d.size)));
-    a.setAttribute('aria-label', d.typeLabel + ', ' + d.dateLabel + (d.title ? ', ' + d.title : '') + ', PDF, ' + kb(d.size) + ', opens in a new tab');
+    var kind = d.kind || 'PDF'; // v1.2.1 (2 Dec 2026): PDF, JPG or PNG, from the server
+    a.appendChild(el('span', 'dl', kind + ' \u00b7 ' + kb(d.size)));
+    a.setAttribute('aria-label', d.typeLabel + ', ' + d.dateLabel + (d.title ? ', ' + d.title : '') + ', ' + kind + ', ' + kb(d.size) + ', opens in a new tab');
     li.appendChild(a);
     return li;
   }
