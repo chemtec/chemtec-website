@@ -15,6 +15,9 @@
 // reset or deleted is refused at once. Anything that goes wrong refuses (fails closed). Protected answers
 // are never cached.
 //
+// v1.2.1 (2 Dec 2026): Netlify's image service is never let at /api/ or /.netlify/ addresses (404), so a customer's
+// file can never be fetched, resized or cached through it.
+//
 // Built by Apex Solved for Chemtec Products Company, 8 Oct 2026.
 
 import { getStore } from "@netlify/blobs";
@@ -72,6 +75,9 @@ export default async (request, context) => {
   // Netlify's image service fetches a file of this site by its url parameter: a protected file stays protected
   if (!kind && (path === "/.netlify/images" || path.startsWith("/.netlify/images/"))) {
     const src = normalizePath(url.searchParams.get("url") || "");
+    // v1.2.1 (2 Dec 2026): never the portal's functions or Netlify's own addresses (a customer's file is only ever
+    // served by its function, to its owner, never copied or cached by the image service), however the url is written
+    if (/(^|\/)(api|\.netlify)(\/|$)/.test(src)) return notFound();
     if (classifyPath(src) === "doc" || src.includes("/assets/docs")) kind = "doc";
   }
   if (!kind) return; // everything else goes straight through
